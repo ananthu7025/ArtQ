@@ -125,7 +125,7 @@ export function useCheckoutFlow(deps: FlowDeps = {}) {
     try {
       await follow((key) => api<InitiateResult>('POST', `/orders/${encodeURIComponent(orderNumber)}/payment/retry`, { paymentMethod }, { 'Idempotency-Key': key }));
     } catch (e) {
-      const expired = e instanceof ApiError && (e.code === 'INVALID_TRANSITION' || e.code === 'NOT_FOUND');
+      const expired = e instanceof ApiError && (e.code === 'ORDER_EXPIRED' || e.code === 'INVALID_TRANSITION' || e.code === 'NOT_FOUND');
       setState(expired ? { step: 'expired', orderNumber } : { step: 'failed', orderNumber, reason: errorText(e) });
     }
   }, [api, follow]);

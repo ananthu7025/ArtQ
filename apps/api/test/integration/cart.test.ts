@@ -239,6 +239,25 @@ describe('cart: re-priced on every read', () => {
     expect(view.totals.subtotal).toBe(12_000);
     expect((await s.get()).body.items[0]).toMatchObject({ priceChanged: false });
   });
+
+  it('a price change is not used up by a checkout quote: the cart page still shows it, once', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 10_000, onHand: 10 }] });
+    const s = shopper();
+    await s.add(p.variantIds[0]!);
+    await prisma.$executeRawUnsafe(`UPDATE product_variants SET price = 12_000 WHERE id = $1`, p.variantIds[0]);
+    await fn.refreshProducts(prisma, [p.productId]);
+    // A read that is not the cart page (a checkout quote, the coupon list) must leave the notice for the customer.
+    const quote = await request(app).post('/v1/checkout/quote').set('Origin', WEB).set('Cookie', s.cookie!).send({ pincode: '682011', paymentMethod: 'COD' });
+    expect(quote.status, JSON.stringify(quote.body)).toBe(200);
+    expect((await request(app).get('/v1/cart/coupons').set('Cookie', s.cookie!)).status).toBe(200);
+    expect(await prisma.cartItem.findFirstOrThrow({ where: { variantId: p.variantIds[0]! } })).toMatchObject({ addedPrice: 10_000 });
+    const shown = (await s.get()).body;
+    expect(shown.items[0]).toMatchObject({ unitPrice: 12_000, priceChanged: true, warning: 'Price changed from ₹100 to ₹120' });
+    expect(shown.warnings).toEqual([expect.stringContaining('Price changed from ₹100 to ₹120')]);
+    expect(await prisma.cartItem.findFirstOrThrow({ where: { variantId: p.variantIds[0]! } })).toMatchObject({ addedPrice: 12_000 });   // shown now: the new reference
+    expect((await s.get()).body.items[0]).toMatchObject({ priceChanged: false });
+  });
+
 });
 
 describe('product detail and live availability', () => {

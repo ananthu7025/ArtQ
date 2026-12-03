@@ -5,7 +5,7 @@
 // checkout.
 import { createHash, randomBytes } from 'node:crypto';
 import { formatINR, freeShippingRemaining, MAX_CART_QUANTITY, priceCart, type CartView, type CheckoutPaymentMethod, type CheckoutQuote, type PricingVariant, type PublicCoupon, type ShippingProblem } from '@artq/shared';
-import type { PrismaClient } from '@prisma/client';
+import type { Prisma, PrismaClient } from '@prisma/client';
 import { destinationFor } from '../shipping/destination.js';
 import { CouponService, couponMessage, summaryOf, toPricingCoupon, type CouponCustomer } from '../coupons/service.js';
 import { AppError } from '../lib/errors.js';
@@ -81,36 +81,45 @@ export class CartService {
     });
   }
 
+  /** The variant's price, after checking that `total` units may be in the cart (max per item, stock). Call inside the cart's lock. */
+  private async checkStock(tx: Prisma.TransactionClient, variantId: number, inCart: number, total: number): Promise<number> {
+    const [v] = await tx.$queryRaw<{ price: number; available: number }[]>`
+      SELECT v.price, GREATEST(v.on_hand - v.reserved, 0)::int AS available FROM product_variants v JOIN products p ON p.id = v.product_id
+      WHERE v.id = ${variantId} AND v.is_active AND v.deleted_at IS NULL AND v.price IS NOT NULL AND p.status = 'ACTIVE' AND p.deleted_at IS NULL`;
+    if (!v) throw new AppError(404, 'NOT_FOUND', 'This option is no longer available');
+    if (total > MAX_CART_QUANTITY) throw new AppError(422, 'QUANTITY_LIMIT', `You can buy at most ${MAX_CART_QUANTITY} of one item`, { max: MAX_CART_QUANTITY, inCart });
+    if (total > v.available) {
+      throw new AppError(409, 'OUT_OF_STOCK', v.available === 0 ? 'This option is out of stock' : `Only ${v.available} left${inCart ? ` (you already have ${inCart} in your cart)` : ''}`, { available: v.available, inCart });
+    }
+    return v.price;
+  }
+
   /** Adds `quantity` of a variant (merging with the same variant already in the cart). */
   async add(cartId: number, variantId: number, quantity: number): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       await tx.$queryRaw`SELECT id FROM carts WHERE id = ${cartId} FOR UPDATE`;   // one change to a cart at a time
-      const [v] = await tx.$queryRaw<{ price: number; available: number }[]>`
-        SELECT v.price, GREATEST(v.on_hand - v.reserved, 0)::int AS available FROM product_variants v JOIN products p ON p.id = v.product_id
-        WHERE v.id = ${variantId} AND v.is_active AND v.deleted_at IS NULL AND v.price IS NOT NULL AND p.status = 'ACTIVE' AND p.deleted_at IS NULL`;
-      if (!v) throw new AppError(404, 'NOT_FOUND', 'This option is no longer available');
       const existing = await tx.cartItem.findUnique({ where: { cartId_variantId: { cartId, variantId } } });
       const inCart = existing?.quantity ?? 0;
       const total = inCart + quantity;
-      if (total > MAX_CART_QUANTITY) throw new AppError(422, 'QUANTITY_LIMIT', `You can buy at most ${MAX_CART_QUANTITY} of one item`, { max: MAX_CART_QUANTITY, inCart });
-      if (total > v.available) {
-        throw new AppError(409, 'OUT_OF_STOCK', v.available === 0 ? 'This option is out of stock' : `Only ${v.available} left${inCart ? ` (you already have ${inCart} in your cart)` : ''}`, { available: v.available, inCart });
-      }
-      await tx.cartItem.upsert({ where: { cartId_variantId: { cartId, variantId } }, create: { cartId, variantId, quantity: total, addedPrice: v.price }, update: { quantity: total, addedPrice: v.price } });
+      const price = await this.checkStock(tx, variantId, inCart, total);
+      await tx.cartItem.upsert({ where: { cartId_variantId: { cartId, variantId } }, create: { cartId, variantId, quantity: total, addedPrice: price }, update: { quantity: total, addedPrice: price } });
       await tx.cart.update({ where: { id: cartId }, data: { lastActivityAt: new Date() } });
     });
   }
 
-  /** Sets an item's quantity (0 removes it). Raising it is checked against stock like an add. */
+  /** Sets an item's quantity (0 removes it). Raising it is checked against stock like an add. Read and write under the cart's lock. */
   async update(cartId: number, itemId: number, quantity: number): Promise<void> {
-    const item = await this.prisma.cartItem.findFirst({ where: { id: itemId, cartId } });
-    if (!item) throw new AppError(404, 'NOT_FOUND', 'This item is no longer in your cart');
-    if (quantity === 0) { await this.remove(cartId, itemId); return; }
-    if (quantity > item.quantity) { await this.add(cartId, item.variantId, quantity - item.quantity); return; }
-    await this.prisma.$transaction([
-      this.prisma.cartItem.update({ where: { id: itemId }, data: { quantity } }),
-      this.prisma.cart.update({ where: { id: cartId }, data: { lastActivityAt: new Date() } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT id FROM carts WHERE id = ${cartId} FOR UPDATE`;   // one change to a cart at a time
+      const item = await tx.cartItem.findFirst({ where: { id: itemId, cartId } });
+      if (!item) throw new AppError(404, 'NOT_FOUND', 'This item is no longer in your cart');
+      if (quantity === 0) await tx.cartItem.delete({ where: { id: itemId } });
+      else if (quantity > item.quantity) {
+        const price = await this.checkStock(tx, item.variantId, item.quantity, quantity);
+        await tx.cartItem.update({ where: { id: itemId }, data: { quantity, addedPrice: price } });
+      } else await tx.cartItem.update({ where: { id: itemId }, data: { quantity } });
+      await tx.cart.update({ where: { id: cartId }, data: { lastActivityAt: new Date() } });
+    });
   }
 
   async remove(cartId: number, itemId: number): Promise<void> {
@@ -123,8 +132,15 @@ export class CartService {
     await this.prisma.cartItem.deleteMany({ where: { cartId } });
   }
 
-  /** The cart's lines re-read from the database: quantities lowered to what is in stock, changes explained. */
-  private async load(cartId: number | null) {
+  /**
+   * The cart's lines re-read from the database: quantities lowered to what is in stock, changes explained.
+   * `ackPrices`: the customer is being shown this cart now, so a price change shown in it becomes the new reference
+   * ("Price changed from X to Y" appears once). Other reads (checkout quotes, coupon lists) must not use it up: they are
+   * not what the customer sees on the cart page.
+   * The writes here are compare-and-set on what was just read, so a read that overlaps an add or a quantity change never
+   * writes its older picture of the line over the newer one.
+   */
+  private async load(cartId: number | null, ackPrices = false) {
     const [ship, pay] = await Promise.all([setting(this.prisma, 'SHIPPING'), setting(this.prisma, 'PAYMENT')]);
     const rows = cartId === null ? [] : await this.prisma.$queryRaw<Row[]>`
       SELECT ci.id AS item_id, ci.variant_id, ci.quantity, ci.added_price, v.sku, v.label, v.price, v.mrp, GREATEST(v.on_hand - v.reserved, 0)::int AS available,
@@ -148,7 +164,7 @@ export class CartService {
       else if (quantity > r.available) {
         quantity = Math.min(r.available, MAX_CART_QUANTITY);
         warning = `Only ${r.available} left, so we changed the quantity to ${quantity}`;
-        await this.prisma.cartItem.update({ where: { id: r.item_id }, data: { quantity } });
+        await this.prisma.cartItem.updateMany({ where: { id: r.item_id, quantity: r.quantity }, data: { quantity } });   // only if still as read
       }
       const priceChanged = sellable && r.price !== r.added_price;
       if (priceChanged && !warning) warning = `Price changed from ${formatINR(r.added_price)} to ${formatINR(r.price!)}`;
@@ -170,9 +186,10 @@ export class CartService {
         ...(warning ? { warning } : {}),
       });
     }
-    // Once shown, a price change is the new reference (the customer has now seen it).
-    const changed = rows.filter((r) => r.price !== null && r.price !== r.added_price).map((r) => r.item_id);
-    for (const id of changed) { const r = rows.find((x) => x.item_id === id)!; await this.prisma.cartItem.update({ where: { id }, data: { addedPrice: r.price! } }); }
+    // Once shown to the customer, a price change is the new reference (they have now seen it).
+    if (ackPrices) {
+      for (const r of rows) if (r.price !== null && r.price !== r.added_price) await this.prisma.cartItem.updateMany({ where: { id: r.item_id, addedPrice: r.added_price }, data: { addedPrice: r.price } });
+    }
 
     return { rows, media, items, lines, variants, warnings, onlineEnabled: pay.razorpayEnabled, pendingExpiryMinutes: pay.pendingExpiryMinutes, settings: { shipping: ship, payment: { codEnabled: pay.codEnabled, codFee: pay.codFee, codMin: pay.codMin, codMax: pay.codMax } } };
   }
@@ -189,15 +206,15 @@ export class CartService {
    * itself once the cart qualifies.
    */
   async view(cartId: number | null, pincode: string | null = null): Promise<CartView> {
-    return (await this.compute(cartId, pincode, null)).view;
+    return (await this.compute(cartId, pincode, null, true)).view;   // the cart as shown to the customer: shown price changes are now acknowledged
   }
 
   /** The cart priced for an optional pincode and payment method, with the pricing engine's full output. */
-  private async compute(cartId: number | null, pincode: string | null, paymentMethod: CheckoutPaymentMethod | null) {
-    const { rows, media, items, lines, variants, warnings, settings, onlineEnabled, pendingExpiryMinutes } = await this.load(cartId);
+  private async compute(cartId: number | null, pincode: string | null, paymentMethod: CheckoutPaymentMethod | null, ackPrices = false) {
+    const { rows, media, items, lines, variants, warnings, settings, onlineEnabled, pendingExpiryMinutes } = await this.load(cartId, ackPrices);
     const { couponId, who } = cartId === null ? { couponId: null, who: { userId: null, email: null } } : await this.customerOf(cartId);
     const coupon = couponId === null ? null : await this.coupons.findById(couponId);
-    if (couponId !== null && !coupon) await this.prisma.cart.update({ where: { id: cartId! }, data: { couponId: null } });   // deleted meanwhile
+    if (couponId !== null && !coupon) await this.prisma.cart.updateMany({ where: { id: cartId!, couponId }, data: { couponId: null } });   // deleted meanwhile (not if another coupon was just applied)
     const check = coupon ? await this.coupons.check(coupon, who) : null;
     // Shipping estimate for a pincode (task 4.5): the one algorithm with the destination's zone and delivery rule.
     const dest = pincode && lines.length ? await destinationFor(this.prisma, pincode) : null;

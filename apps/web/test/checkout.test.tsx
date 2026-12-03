@@ -233,6 +233,19 @@ describe('placing and paying', () => {
     expect(sent('POST', '/orders/AQ2/payment/retry').map((c) => [c.body, c.headers['Idempotency-Key']])).toEqual([[{ paymentMethod: 'RAZORPAY' }, 'key-2'], [{ paymentMethod: 'COD' }, 'key-3']]);
   });
 
+  it('Retry payment on an order the server says has expired (ORDER_EXPIRED) → the expired page, not more retry buttons', async () => {
+    const u = userEvent.setup();
+    routes['POST /checkout/initiate'] = () => json({ orderNumber: 'AQ9', status: 'PENDING_PAYMENT', total: 54_900, expiresAt: 'x', razorpay: { keyId: 'k', orderId: 'o9', amount: 54_900, currency: 'INR', name: 'ArtQ', prefill: {} } }, 201);
+    routes['POST /checkout/payment-failed'] = () => json({ ok: true });
+    routes['POST /orders/AQ9/payment/retry'] = () => json({ error: { code: 'ORDER_EXPIRED', message: 'This order has expired. Please check out again.' } }, 409);
+    page(flowDeps(async () => ({ kind: 'closed' }) as never));
+    await fillGuest(u);
+    await u.click(screen.getByRole('button', { name: 'Place order · ₹549' }));
+    await u.click(await screen.findByRole('button', { name: 'Retry payment' }));
+    expect(await screen.findByRole('heading', { name: 'This order has expired' })).toBeTruthy();
+    expect(screen.queryByRole('button', { name: 'Retry payment' })).toBeNull();
+  });
+
   it('verify says PROCESSING → polls the status until placed; if it takes too long → "we’ll email you"', async () => {
     const u = userEvent.setup();
     routes['POST /checkout/initiate'] = () => json({ orderNumber: 'AQ3', status: 'PENDING_PAYMENT', total: 54_900, expiresAt: 'x', razorpay: { keyId: 'k', orderId: 'o', amount: 1, currency: 'INR', name: 'ArtQ', prefill: {} } }, 201);

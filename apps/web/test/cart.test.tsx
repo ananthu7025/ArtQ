@@ -96,6 +96,33 @@ describe('cart page', () => {
     expect(await screen.findByText('FREE shipping', { exact: false })).toBeTruthy();
   });
 
+  it('the summary only calls the line "Total" once shipping is in it; before that it says "Total before shipping" and why', async () => {
+    const known = (shipping: object, total: number) => totals({ itemCount: 2, subtotal: 99_800, total, shipping: { ...totals().shipping, ...shipping } });
+    // 1. No pincode yet: shipping is "Calculated at checkout" and not in the total.
+    routes['GET /cart'] = () => json(view({ items: [item({ id: 1, quantity: 2, lineTotal: 99_800 })], totals: known({ amount: null, estimated: true }, 99_800) }));
+    const first = page();
+    expect(await screen.findByRole('heading', { name: /Your cart \(2 items\)/ })).toBeTruthy();
+    const summary = () => within(screen.getByRole('region', { name: 'Order summary' }));
+    expect(summary().getByText('Total before shipping').nextElementSibling!.textContent).toBe('₹998');
+    expect(summary().queryByText('Total')).toBeNull();
+    expect(summary().getByText(/Shipping is added at checkout, so you will pay more than this/)).toBeTruthy();
+    first.unmount();
+    // 2. Pincode known: shipping is in the total, which is what Razorpay will ask for, and the note is gone.
+    routes['GET /cart'] = () => json(view({ items: [item({ id: 1, quantity: 2, lineTotal: 99_800 })], totals: known({ amount: 4100, estimated: false, pincode: '695009' }, 103_900) }));
+    const second = page();
+    expect(await screen.findByRole('heading', { name: /Your cart \(2 items\)/ })).toBeTruthy();
+    expect(summary().getByText('Total').nextElementSibling!.textContent).toBe('₹1,039');
+    expect(summary().queryByText('Total before shipping')).toBeNull();
+    expect(summary().queryByText(/Shipping is added at checkout/)).toBeNull();
+    second.unmount();
+    // 3. Shipping waived by a free-shipping coupon (amount not yet known but free): that is a known total too.
+    routes['GET /cart'] = () => json(view({ items: [item({ id: 1, quantity: 2, lineTotal: 99_800 })], totals: known({ amount: null, estimated: true, freeApplied: true }, 99_800) }));
+    page();
+    expect(await screen.findByRole('heading', { name: /Your cart \(2 items\)/ })).toBeTruthy();
+    expect(summary().getByText('Total').nextElementSibling!.textContent).toBe('₹998');
+    expect(summary().queryByText(/Shipping is added at checkout/)).toBeNull();
+  });
+
   it('quantity: + and − send the new quantity; + stops at what is available; a stock error shows on the line', async () => {
     const u = userEvent.setup();
     routes['GET /cart'] = () => json(view({ items: [item({ id: 1, quantity: 2, maxQuantity: 3 })] }));

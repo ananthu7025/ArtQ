@@ -130,6 +130,103 @@ describe('online (Razorpay)', () => {
     expect(fake.createCalls).toBe(1);
   });
 
+  it('the cart changed after the order was made: a new key does NOT return the old order; it is cancelled (stock released) and a new one matches the cart', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body());
+    expect(first.status, JSON.stringify(first.body)).toBe(201);
+    // The customer goes back and adds one more unit; the cart now totals more than the pending order.
+    const added = await request(app()).post('/v1/cart/items').set('Origin', WEB).set('Cookie', g.cookie).send({ variantId: p.variantIds[0], quantity: 1 });
+    expect(added.status, JSON.stringify(added.body)).toBe(201);
+    const second = await g.initiate(await g.body());
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(second.body.orderNumber).not.toBe(first.body.orderNumber);
+    expect(second.body.total).toBeGreaterThan(first.body.total);                      // the cart's new total, not the old ₹ amount
+    expect(second.body.razorpay.amount).toBe(second.body.total);                      // what Razorpay will ask for is what the cart says
+    const [old, fresh] = [await orderOf(first.body.orderNumber), await orderOf(second.body.orderNumber)];
+    expect(old.status).toBe('CANCELLED');
+    expect(old.reservations.every((r) => r.status === 'RELEASED')).toBe(true);
+    expect([fresh.status, fresh.items.map((i) => i.quantity)]).toEqual(['PENDING_PAYMENT', [2]]);
+    expect(await prisma.order.count({ where: { cartId: fresh.cartId, status: 'PENDING_PAYMENT' } })).toBe(1);   // still never two pending orders
+    expect(fake.createCalls).toBe(2);
+  });
+
+  it('same cart but a different phone: the old order is not reused (it would carry the old contact); it is cancelled and a new one is made', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body({ contact: { email: 'hema@example.com', phone: '9847012345' } }));
+    const second = await g.initiate(await g.body({ contact: { email: 'hema@example.com', phone: '9847099999' } }));
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(second.body.orderNumber).not.toBe(first.body.orderNumber);
+    expect((await orderOf(first.body.orderNumber)).status).toBe('CANCELLED');
+    expect((await orderOf(second.body.orderNumber)).contactPhone).toBe('+919847099999');
+  });
+
+  it('a retry that fails its own checks (wrong expectedTotal) leaves the earlier pending order untouched', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body());
+    const bad = await g.initiate(await g.body({ contact: { email: 'hema@example.com', phone: '9847099999' }, expectedTotal: 1 }));
+    expect(bad.status).toBe(409);
+    const old = await orderOf(first.body.orderNumber);
+    expect(old.status).toBe('PENDING_PAYMENT');
+    expect(old.reservations.every((r) => r.status !== 'RELEASED')).toBe(true);
+  });
+
+  it('a change in a note or business detail is not served the old order (they print on the invoice)', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body({ businessName: 'Hema Arts' }));
+    const second = await g.initiate(await g.body({ businessName: 'Hema Arts Pvt' }));
+    expect(second.status, JSON.stringify(second.body)).toBe(201);
+    expect(second.body.orderNumber).not.toBe(first.body.orderNumber);
+    expect((await orderOf(first.body.orderNumber)).status).toBe('CANCELLED');
+    expect((await orderOf(second.body.orderNumber)).businessName).toBe('Hema Arts Pvt');
+  });
+
+  it('the old order was already paid in Razorpay: it is applied (PLACED), not cancelled, and no new order is made', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body());
+    fake.pay(first.body.razorpay.orderId);
+    const again = await g.initiate(await g.body({ contact: { email: 'hema@example.com', phone: '9847099999' } }));
+    expect([again.status, again.body.orderNumber, again.body.status]).toEqual([200, first.body.orderNumber, 'PLACED']);
+    expect(await orderOf(first.body.orderNumber)).toMatchObject({ status: 'PLACED', paymentStatus: 'PAID' });
+  });
+
+  it('the old order has a payment being confirmed (authorized): 409 PAYMENT_IN_PROGRESS, the order is kept and no Razorpay window is reopened', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const first = await g.initiate(await g.body());
+    fake.pay(first.body.razorpay.orderId, { status: 'authorized' });
+    const again = await g.initiate(await g.body({ contact: { email: 'hema@example.com', phone: '9847099999' } }));
+    expect(again.status).toBe(409);
+    expect(again.body.error.code).toBe('PAYMENT_IN_PROGRESS');
+    expect((await orderOf(first.body.orderNumber)).status).toBe('PENDING_PAYMENT');
+    expect(fake.createCalls).toBe(1);
+  });
+
+  it('two checkouts for one cart at the same moment (different keys): never an error, never two pending orders', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 1);
+    const b = await g.body();
+    const [x, y] = await Promise.all([g.initiate(b), g.initiate(b)]);
+    expect([x.status, y.status].every((c) => c === 200 || c === 201 || c === 202)).toBe(true);
+    expect(x.body.orderNumber).toBe(y.body.orderNumber);
+    const cartId = (await prisma.order.findUniqueOrThrow({ where: { orderNumber: x.body.orderNumber } })).cartId;
+    expect(await prisma.order.count({ where: { cartId, status: 'PENDING_PAYMENT' } })).toBe(1);
+  });
+
+  it('the cart did not change: another key still returns the same pending order (the Razorpay window can be reopened)', async () => {
+    const p = await liveProduct(prisma, { variants: [{ price: 30_000 }] });
+    const g = await guest(p, 2);
+    const first = await g.initiate(await g.body());
+    const again = await g.initiate(await g.body());
+    expect([again.status, again.body.orderNumber]).toEqual([200, first.body.orderNumber]);
+    expect((await orderOf(first.body.orderNumber)).status).toBe('PENDING_PAYMENT');
+    expect(fake.createCalls).toBe(1);
+  });
+
   it('provider refuses (4xx) → order kept, attempt CREATION_FAILED, 201 retryPayment', async () => {
     const p = await liveProduct(prisma);
     const g = await guest(p);

@@ -6,7 +6,8 @@
 // Failure matrix: provider 4xx → attempt CREATION_FAILED, 201 {razorpay:null, retryPayment:true}; timeout/5xx → attempt
 // PROVIDER_UNKNOWN, 202 PAYMENT_STARTING with the key kept open; a retry (same key) or the reconciler RESUMES the
 // attached order: adopt the provider order found by our receipt, or create one with the same receipt once the lookup
-// grace has passed. A new key for a cart that already has a pending order returns that order (200).
+// grace has passed. A new key for a cart that already has a pending order returns that order (200), but only while the
+// cart still matches it; if not, that order is cancelled (stock released, after checking Razorpay for a payment) and a new one is made.
 import { createHash, randomBytes } from 'node:crypto';
 import { formatINR, type CheckoutInitiateInput, type InitiateResult, type checkoutInitiateBody } from '@artq/shared';
 import type { Prisma, PrismaClient } from '@prisma/client';
@@ -57,11 +58,60 @@ export class CheckoutService {
     return this.d.provider;
   }
 
+  /**
+   * Before a pending order is cancelled for a new one: any payment already made on any of its attempts is applied (never
+   * cancel an order the customer has paid). Returns PLACED when it turned out paid, PROCESSING while a payment is being confirmed, else OPEN.
+   */
+  private async settleBeforeCancel(pending: PendingOrder): Promise<'OPEN' | 'PLACED' | 'PROCESSING'> {
+    if (pending.paymentAttempts.length) {
+      if (!this.d.provider) throw new AppError(503, 'PAYMENT_PROVIDER_UNAVAILABLE', 'We couldn’t check your earlier payment just now. Please try again in a minute.');
+      try {
+        const ids = new Set(pending.paymentAttempts.flatMap((a) => (a.providerOrderId ? [a.providerOrderId] : [])));
+        for (const a of pending.paymentAttempts.filter((x) => !x.providerOrderId)) for (const po of await this.d.provider.findOrdersByReceipt(a.receipt)) ids.add(po.id);
+        for (const id of ids) for (const pay of await this.d.provider.orderPayments(id)) if (pay.status !== 'created' && pay.status !== 'failed') await applySnapshot(this.d.prisma, pay, 'CUSTOMER');
+      } catch (e) {
+        if (e instanceof ProviderError) throw new AppError(503, 'PAYMENT_PROVIDER_UNAVAILABLE', 'We couldn’t check your earlier payment just now. Please try again in a minute.');
+        throw e;
+      }
+    }
+    const now = await this.d.prisma.order.findUniqueOrThrow({ where: { id: pending.id }, select: { status: true, paymentStatus: true } });
+    if (['PLACED', 'CONFIRMED', 'COMPLETED'].includes(now.status)) return 'PLACED';
+    if (now.status === 'PENDING_PAYMENT' && now.paymentStatus !== 'UNPAID') return 'PROCESSING';   // authorized, not yet captured: never a second payment
+    return 'OPEN';
+  }
+
+  /** Is the pending order still what this request would order: same items, prices, total, delivery address, contact and payment method? */
+  private async pendingMatchesCart(p: { cartId: number; userId: number | null; body: Body }, pending: PendingOrder): Promise<boolean> {
+    const b = p.body;
+    const ship = await this.shippingAddress(p.userId, b);
+    if (pending.paymentMethod !== b.paymentMethod || pending.contactEmail !== b.contact.email || pending.contactPhone !== b.contact.phone || pending.billSameAsShip !== b.billingSameAsShipping) return false;
+    if (pending.shipName !== ship.fullName || pending.shipPhone !== ship.phone || pending.shipLine1 !== ship.line1 || pending.shipLine2 !== ship.line2 || pending.shipLandmark !== ship.landmark
+      || pending.shipCity !== ship.city || pending.shipState !== ship.state || pending.shipPincode !== ship.pincode) return false;
+    const bill = b.billingSameAsShipping ? null : await this.place(b.billingAddress!, 'billingAddress');
+    if (canon(pending.billingSnapshot ?? null) !== canon(bill)) return false;
+    if ((pending.gstin ?? null) !== (b.gstin ?? null) || (pending.businessName ?? null) !== (b.businessName ?? null) || (pending.customerNote ?? null) !== (b.customerNote ?? null)) return false;
+    const q = await this.d.carts.priceForCheckout(p.cartId, ship.pincode, b.paymentMethod);
+    if (q.view.totals.total !== pending.total) return false;
+    const sig = (l: { variantId: number | null; quantity: number; unitPrice: number }[]) => l.map((x) => `${x.variantId}:${x.quantity}:${x.unitPrice}`).sort().join('|');
+    return sig(q.priced.lines.filter((l) => l.error === null).map((l) => ({ variantId: l.variantId, quantity: l.quantity, unitPrice: l.unitPrice! }))) === sig(pending.items);
+  }
+
   async initiate(ctx: IdempotencyContext, p: { cartId: number; userId: number | null; body: Body; ip: string | null; userAgent: string | null }): Promise<IdempotentResult> {
     const run: Run = (work) => ctx.tx(work);
     if (ctx.resume?.resourceType === 'order') return this.resume(run, ctx, ctx.resume.resourceId, 201);
-    const pending = await this.d.prisma.order.findFirst({ where: { cartId: p.cartId, status: 'PENDING_PAYMENT' }, select: { orderNumber: true } });
-    if (pending) return this.resume(run, ctx, pending.orderNumber, 200);
+    const pending: PendingOrder | null = await this.d.prisma.order.findFirst({
+      where: { cartId: p.cartId, status: 'PENDING_PAYMENT' },
+      select: {
+        id: true, orderNumber: true, total: true, paymentMethod: true, contactEmail: true, contactPhone: true, billSameAsShip: true, billingSnapshot: true, gstin: true, businessName: true, customerNote: true,
+        shipName: true, shipPhone: true, shipLine1: true, shipLine2: true, shipLandmark: true, shipCity: true, shipState: true, shipPincode: true,
+        items: { select: { variantId: true, quantity: true, unitPrice: true } },
+        paymentAttempts: { select: { providerOrderId: true, receipt: true } },
+      },
+    });
+    // A new key for the same cart continues the pending order, but only while this request still is what that order was
+    // made from. If not (cart, address, contact or payment method changed), the old order is retired (stock released)
+    // below, in the same transaction that creates the new one, once the new request has passed every check.
+    if (pending && (await this.pendingMatchesCart(p, pending))) return this.resume(run, ctx, pending.orderNumber, 200);
     const cart = await this.d.prisma.cart.findUnique({ where: { id: p.cartId }, select: { status: true } });
     if (cart?.status !== 'ACTIVE') throw new AppError(422, 'CART_EMPTY', 'Your cart is empty.');   // its order was placed
     const b = p.body;
@@ -80,7 +130,17 @@ export class CheckoutService {
     const quote = q.priced.shipping;
     if (!quote?.ok || !q.dest?.zone) throw new AppError(422, 'PINCODE_NOT_SERVICEABLE', 'Sorry, we don’t deliver to this pincode yet.');
 
+    if (pending) {
+      const settled = await this.settleBeforeCancel(pending);
+      if (settled === 'PLACED') return this.resume(run, ctx, pending.orderNumber, 200);
+      if (settled === 'PROCESSING') throw new AppError(409, 'PAYMENT_IN_PROGRESS', 'A payment for your earlier order is being confirmed. Please try again in a few minutes.');
+    }
+
     const order = await run(async (tx) => {
+      if (pending) {
+        const released = await fn.releaseUnpaidOrder(tx, { orderId: pending.id, newStatus: 'CANCELLED', reason: 'Replaced by a new checkout (the cart or details changed)', actor: 'CUSTOMER' });
+        if (released === 'SKIPPED') throw new AppError(409, 'PAYMENT_IN_PROGRESS', 'A payment for your earlier order is being confirmed. Please try again in a few minutes.');
+      }
       const [seq] = await tx.$queryRaw<{ n: string }[]>`SELECT 'AQ' || nextval('order_number_seq') AS n`;
       const orderNumber = seq!.n;
       const lines = q.priced.lines.filter((l) => l.error === null);
@@ -125,7 +185,16 @@ export class CheckoutService {
       }
       const attempt = await tx.paymentAttempt.create({ data: { orderId: created.id, receipt: `AQA_${created.id}`, amount: created.total } });
       return { ...created, attempt };
+    }).catch((e) => {
+      // Two checkouts for one cart at the same moment: the other one won the one-pending-order-per-cart index.
+      if (typeof e === 'object' && e !== null && e.code === 'P2002') return null;
+      throw e;
     });
+    if (!order) {
+      const other = await this.d.prisma.order.findFirst({ where: { cartId: p.cartId, status: 'PENDING_PAYMENT' }, select: { orderNumber: true } });
+      if (!other) throw new AppError(409, 'CHECKOUT_IN_PROGRESS', 'Your checkout is already being processed. Please try again in a moment.');
+      return this.resume(run, ctx, other.orderNumber, 200);
+    }
 
     if (order.paymentMethod === 'COD') return { status: 201, body: { orderNumber: order.orderNumber, status: 'PLACED', total: order.total } satisfies InitiateResult, resource: { type: 'order', id: order.orderNumber } };
     return this.startPayment(run, ctx, { ...order, attempt: order.attempt! }, 201);
@@ -330,6 +399,16 @@ export class CheckoutService {
     await tx.address.create({ data: { userId, label, fullName: s.fullName, phone: s.phone, line1: s.line1, line2: s.line2, landmark: s.landmark, city: s.city, stateId: s.stateId, countryId: state.countryId, pincode: s.pincode, isDefault: count === 0 } });
   }
 }
+
+/** JSON with sorted keys, so a stored jsonb value and a freshly built object compare equal. */
+const canon = (v: unknown): string => JSON.stringify(v, (_k, x: unknown) => (x && typeof x === 'object' && !Array.isArray(x) ? Object.fromEntries(Object.entries(x).sort(([a], [b]) => a.localeCompare(b))) : x));
+
+type PendingOrder = {
+  id: number; orderNumber: string; total: number; paymentMethod: string; contactEmail: string; contactPhone: string; billSameAsShip: boolean; billingSnapshot: unknown; gstin: string | null; businessName: string | null; customerNote: string | null;
+  shipName: string; shipPhone: string; shipLine1: string; shipLine2: string | null; shipLandmark: string | null; shipCity: string; shipState: string; shipPincode: string;
+  items: { variantId: number | null; quantity: number; unitPrice: number }[];
+  paymentAttempts: { providerOrderId: string | null; receipt: string }[];
+};
 
 type OrderForPayment = {
   orderNumber: string; total: number; expiresAt: Date | null; shipName: string; contactEmail: string; contactPhone: string;
