@@ -243,6 +243,8 @@ function ShippingEstimate({ cart }: { cart: CartView }) {
 function Summary({ cart }: { cart: CartView }) {
   const t = cart.totals;
   const row = 'flex justify-between gap-3';
+  // Until the delivery pincode is known, shipping is not in the total: say so, or the cart shows less than Razorpay charges.
+  const shippingKnown = t.shipping.amount !== null || t.shipping.freeApplied;
   return (
     <section aria-labelledby="summary-heading" className="rounded-lg bg-surface-50 p-4 text-sm">
       <h2 id="summary-heading" className="mb-3 text-base font-semibold text-ink-900">Order summary</h2>
@@ -251,8 +253,9 @@ function Summary({ cart }: { cart: CartView }) {
         <div className={row}><dt className="text-ink-700">Subtotal ({itemsText(t.itemCount)})</dt><dd className="text-ink-900">{formatINR(t.subtotal)}</dd></div>
         {t.couponDiscount > 0 && <div className={row}><dt className="text-ink-700">Coupon {cart.coupon?.code}</dt><dd className="text-success-700">−{formatINR(t.couponDiscount)}</dd></div>}
         <div className={row}><dt className="text-ink-700">Shipping</dt><dd className="text-ink-900">{t.shipping.amount === null ? (t.shipping.freeApplied ? 'Free' : 'Calculated at checkout') : t.shipping.amount === 0 ? 'Free' : formatINR(t.shipping.amount)}</dd></div>
-        <div className={`${row} border-t border-surface-200 pt-3 text-base`}><dt className="font-semibold text-ink-900">Total</dt><dd className="font-semibold text-ink-900">{formatINR(t.total)}</dd></div>
+        <div className={`${row} border-t border-surface-200 pt-3 text-base`}><dt className="font-semibold text-ink-900">{shippingKnown ? 'Total' : 'Total before shipping'}</dt><dd className="font-semibold text-ink-900">{formatINR(t.total)}</dd></div>
       </dl>
+      {!shippingKnown && <p className="mt-2 text-ink-700">Shipping is added at checkout, so you will pay more than this. Enter your pincode to see it now.</p>}
       {t.savings > 0 && <p className="mt-2 font-medium text-success-700">You save {formatINR(t.savings)} on this order</p>}
     </section>
   );

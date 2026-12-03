@@ -34,7 +34,7 @@ describe.skipIf(!existsSync(next))('next build output', () => {
     expect(html).toContain('lang="en-IN"');
     expect(html).toContain('ARTQ');
     // The announcement comes from the API, or from @artq/shared's defaults when the build cannot reach it.
-    expect(html).toContain('Free shipping on orders above ₹1000');
+    expect(html).toContain('Shipping all over India');
     for (const landmark of ['<header', 'id="main"', '<footer', 'Skip to content', 'ALL RIGHTS RESERVED']) expect(html).toContain(landmark);
   });
   it('emits the design-token utilities and variables', () => {
