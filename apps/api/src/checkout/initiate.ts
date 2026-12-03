@@ -138,7 +138,7 @@ export class CheckoutService {
 
     const order = await run(async (tx) => {
       if (pending) {
-        const released = await fn.releaseUnpaidOrder(tx, { orderId: pending.id, newStatus: 'CANCELLED', reason: 'Replaced by a new checkout (the cart or details changed)', actor: 'CUSTOMER' });
+        const released = await fn.releaseUnpaidOrder(tx, { orderId: pending.id, newStatus: 'CANCELLED', reason: 'Replaced by a new checkout', actor: 'CUSTOMER' });
         if (released === 'SKIPPED') throw new AppError(409, 'PAYMENT_IN_PROGRESS', 'A payment for your earlier order is being confirmed. Please try again in a few minutes.');
       }
       const [seq] = await tx.$queryRaw<{ n: string }[]>`SELECT 'AQ' || nextval('order_number_seq') AS n`;
