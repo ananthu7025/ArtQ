@@ -37,6 +37,12 @@ describe.skipIf(!existsSync(next))('next build output', () => {
     expect(html).toContain('Shipping all over India');
     for (const landmark of ['<header', 'id="main"', '<footer', 'Skip to content', 'ALL RIGHTS RESERVED']) expect(html).toContain(landmark);
   });
+  it('links the ArtQ favicon (ico + png) and the Apple touch icon on the home page', () => {
+    const html = readFileSync(join(next, 'server', 'app', 'index.html'), 'utf8');
+    expect(html).toMatch(/<link rel="icon" href="\/favicon\.ico/);
+    expect(html).toMatch(/<link rel="icon" href="\/icon\.png"/);
+    expect(html).toMatch(/<link rel="apple-touch-icon" href="\/apple-icon\.png"/);
+  });
   it('emits the design-token utilities and variables', () => {
     const dir = join(next, 'static', 'chunks');
     const css = readdirSync(dir).filter((f) => f.endsWith('.css')).map((f) => readFileSync(join(dir, f), 'utf8')).join('\n');

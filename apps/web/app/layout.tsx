@@ -17,6 +17,12 @@ export const metadata: Metadata = {
   metadataBase: new URL(SITE_URL),
   title: { default: SITE_TITLE, template: '%s | ArtQ' },
   description: SITE_DESCRIPTION,
+  // The ArtQ logo as the browser-tab / home-screen icon. Plain files in public/ (not Next's icon route files, which would
+  // add route handlers to this frontend-only app).
+  icons: {
+    icon: [{ url: '/favicon.ico', sizes: 'any' }, { url: '/icon.png', type: 'image/png', sizes: '512x512' }],
+    apple: [{ url: '/apple-icon.png', sizes: '180x180' }],
+  },
   openGraph: { siteName: 'ArtQ', locale: 'en_IN', type: 'website', title: SITE_TITLE, description: SITE_DESCRIPTION },
   twitter: { card: 'summary_large_image' },
   // Staging and previews are never indexed (NEXT_PUBLIC_SEO_NOINDEX=1); robots.txt refuses crawlers there too.
