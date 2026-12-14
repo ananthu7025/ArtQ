@@ -68,7 +68,7 @@ describe('Home sections', () => {
     }
   });
 
-  it('a slide with no heading or subheading shows no default "ARTQ / Wood moulds & resins" text, only its CTA, compact and centred', () => {
+  it('a slide with no heading or subheading shows no default "ARTQ / Wood moulds & resins" text, only its CTA, compact and low on the picture', () => {
     const { container } = render(<HomeSections home={HOME} />);
     const first = container.querySelector('[aria-label="1 of 2"]') as HTMLElement;
     expect(first.textContent).toBe('ARTQShop resins');                               // the hidden h1 and the button, nothing else
@@ -77,9 +77,13 @@ describe('Home sections', () => {
     const cta = within(first).getByRole('link', { name: 'Shop resins' });
     expect(cta.className).toContain('h-10');
     expect(cta.className).toContain('px-5');
-    expect(cta.className).not.toContain('mt-');                                       // no gap above: the block is centred by the flex column
+    expect(cta.className).not.toContain('mt-');                                       // no gap above: nothing is stacked over it
     expect(cta.parentElement!.className).toContain('items-center');
-    expect(cta.parentElement!.className).toContain('justify-center');
+    expect(cta.parentElement!.className).toContain('justify-end');                    // low on the picture, above the dots, not in the middle
+    expect(cta.parentElement!.className).toContain('pb-');
+    expect(cta.parentElement!.className).not.toContain('justify-center');
+    const second = container.querySelector('[aria-label="2 of 2"]') as HTMLElement;   // a slide with its own heading stays centred
+    expect(within(second).getByText('Diwali Collection').parentElement!.className).toContain('justify-center');
   });
 
   it('API down / nothing configured: the brand hero with its h1 and a Shop link', () => {
