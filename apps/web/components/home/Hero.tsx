@@ -92,7 +92,8 @@ export function Hero({ slides, intervalMs }: { slides: HomeHeroSlide[]; interval
               )}
               <SlideVideo slide={s} playing={active && !paused} />
               <div aria-hidden className="absolute inset-0 bg-[linear-gradient(180deg,rgba(17,24,39,0.15),rgba(17,24,39,0.6))]" />
-              <div className="relative flex min-h-[60vh] flex-col items-center justify-center px-4 text-center md:min-h-[70vh]">
+              {/* A slide with no text puts its button low, above the dots, so it sits on the picture's lower part instead of its middle. */}
+              <div className={`relative flex min-h-[60vh] flex-col items-center px-4 text-center md:min-h-[70vh] ${s.heading || s.subheading ? 'justify-center' : 'justify-end pb-[4.5rem] md:pb-20'}`}>
                 {/* Only the heading and subheading the admin wrote are shown: no default "ARTQ / Wood moulds & resins" on top of the
                     slide's own picture. The first slide keeps a hidden h1 so the page outline is unchanged. */}
                 {s.heading
